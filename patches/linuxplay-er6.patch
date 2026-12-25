@@ -1,0 +1,330 @@
+--- a/build/engine/discovery.js
++++ b/build/engine/discovery.js
+@@ -81,7 +81,7 @@
+             try {
+                 // Wildcard reception permits multicast packets; membership and outbound
+                 // multicast remain explicitly limited to the selected interface.
+-                const socket = (deps.mdns || mdns)({ type: family === 'IPv6' ? 'udp6' : 'udp4', ip: family === 'IPv6' ? 'ff02::fb' : '224.0.0.251', interface: source, bind: family === 'IPv6' ? '::' : '0.0.0.0', reuseAddr: true });
++                const socket = (deps.mdns || mdns)({ type: 'udp4', ip: '224.0.0.251', interface: source, bind: '0.0.0.0', reuseAddr: true });
+                 this.sockets.push(socket);
+                 socket.on('error', (error) => this.diagnostic('socket-' + family + '-' + this.errorCode(error), family + '套接字错误/' + this.errorCode(error)));
+                 socket.on('warning', (error) => this.diagnostic('warning-' + family + '-' + this.errorCode(error), family + '多播警告/' + this.errorCode(error)));
+--- a/build/engine/iap.js
++++ b/build/engine/iap.js
+@@ -10,6 +10,8 @@
+ // iAP2 link/CSM port derived from MacPlay's iap2-link and AndroidPlay's
+ // Iap2WirelessControlClient. Header and payload each have an additive checksum.
+ const node_events_1 = require("node:events");
++const node_fs_1 = require("node:fs");
++function dlog(s) { try { node_fs_1.appendFileSync('/tmp/iap2.log', new Date().toISOString().slice(11, 23) + ' ' + s + '\n'); } catch { } }
+ exports.marker = Buffer.from('ff550200ee10', 'hex');
+ const u16 = (n) => { const b = Buffer.alloc(2); b.writeUInt16BE(n); return b; };
+ exports.u16 = u16;
+@@ -51,7 +53,7 @@
+         super();
+         this.stream = stream;
+         this.options = options;
+-        this.writer = b => stream.write(b);
++        this.writer = b => { dlog('TX len=' + b.length + ' ' + b.subarray(0, 12).toString('hex')); stream.write(b); };
+         stream.on('data', b => this.feed(b));
+         stream.on('error', () => this.fail('iAP2传输错误'));
+         stream.on('end', () => this.transportClosed());
+@@ -70,7 +72,7 @@
+     fail(reason) { if (this.state === 'dead')
+         return; this.close(); this.emit('failed', reason); }
+     tick() { const now = Date.now(); if (this.state === 'detect') {
+-        if (now - this.began > 15000)
++        if (now - this.began > 3600000)
+             return this.fail('iAP2检测超时');
+         if (now - this.lastNegotiate > 1000) {
+             this.writer(exports.marker);
+@@ -78,7 +80,7 @@
+         }
+     }
+     else if (this.state === 'negotiate') {
+-        if (now - this.began > 20000)
++        if (now - this.began > 3600000)
+             return this.fail('iAP2链路协商超时');
+         if (now - this.lastNegotiate > 500)
+             this.sync();
+@@ -122,8 +124,9 @@
+                 return;
+             const b = this.buffer.subarray(0, len);
+             this.buffer = this.buffer.subarray(len);
+-            if (checksum(b.subarray(0, 9)) !== 0 || len > 9 && checksum(b.subarray(9)) !== 0)
+-                continue;
++            const big = len === 0xffff;
++            if (checksum(b.subarray(0, 9)) !== 0 || (!big && len > 9 && checksum(b.subarray(9)) !== 0)) { dlog('RX-BADCHK len=' + len + ' ' + b.subarray(0, 12).toString('hex')); continue; }
++            dlog((big ? 'RX-BIG len=' : 'RX len=') + len + ' ' + b.subarray(0, 12).toString('hex'));
+             const ctrl = b[4], seq = b[5], ack = b[6], sid = b[7], data = len > 9 ? b.subarray(9, -1) : undefined;
+             if (ctrl & 16)
+                 return this.fail('iPhone重置iAP2链路');
+@@ -131,7 +134,8 @@
+                 if (!data || data.length < 10 || data[0] !== 1)
+                     return this.fail('无效的iAP2同步参数');
+                 this.maxOutgoing = Math.max(1, Math.min(64, data[1]));
+-                this.maxLen = Math.max(64, data.readUInt16BE(2));
++                this.maxLen = Math.max(64, Math.min(parseInt(process.env.IAP2_MAXLEN || '130', 10), data.readUInt16BE(2)));
++                dlog('SYNC ctrl=' + ctrl + ' seq=' + seq + ' ack=' + ack + ' peerMax=' + data.readUInt16BE(2) + ' use=' + this.maxLen + ' cc=' + data[1] + ' to=' + data.readUInt16BE(4) + ' retry=' + data[8]);
+                 this.timeout = data.readUInt16BE(4);
+                 this.maxRetries = data[8];
+                 this.ack = seq;
+@@ -157,6 +161,7 @@
+                 const distance = (seq - this.ack) & 255;
+                 if (distance === 1) {
+                     this.ack = seq;
++                    const seqBefore = this.seq;
+                     this.deliver(sid, data);
+                     while (this.outOfOrder.has((this.ack + 1) & 255)) {
+                         const next = (this.ack + 1) & 255, v = this.outOfOrder.get(next);
+@@ -164,12 +169,13 @@
+                         this.ack = next;
+                         this.deliver(v.session, v.data);
+                     }
++                    if (this.seq === seqBefore)
++                        this.writer(packet(64, this.seq, this.ack, 0));
+                 }
+                 else if (distance > 1 && distance < 128 && this.outOfOrder.size < 64) {
+                     this.outOfOrder.set(seq, { session: sid, data });
+                     this.writer(packet(32, this.seq, this.ack, 0, Buffer.from([...this.outOfOrder.keys()])));
+                 }
+-                this.writer(packet(64, this.seq, this.ack, 0));
+             }
+         }
+     }
+@@ -231,7 +237,7 @@
+         this.cfg = cfg;
+         link.on('csm', (id, p) => { this.receive(id, p).catch((e) => this.emit('failed', e.message || 'iAP2认证或消息处理失败')); });
+         link.on('failed', s => this.emit('failed', s));
+-        this.deadline = setTimeout(() => this.emit('failed', '配件识别或认证超时'), 45000);
++        this.deadline = setTimeout(() => this.emit('failed', '配件识别或认证超时'), 600000);
+     }
+     send(id, p = []) { this.link.send(csm(id, p)); }
+     wifi() { const count = this.transportNotified ? this.postWifi : this.preWifi; if (count >= 3)
+--- a/build/engine/media.js
++++ b/build/engine/media.js
+@@ -28,11 +28,11 @@
+ function reportAudioTransport() { for (const [id, stats] of transportStats)
+     send({ type: 'diagnostic', status: '音频网络接收统计', detail: JSON.stringify({ stream: id, ...stats, lastPacketAt: undefined, silenceMs: stats.lastPacketAt ? Date.now() - stats.lastPacketAt : undefined, active: receivers.get(id)?.active }) }); }
+ const microphones = new Map();
+-async function bind(s) { return new Promise((resolve, reject) => { s.once('error', reject); s.bind({ port: 0, address: '::' }, () => { s.off('error', reject); s.on('error', () => send({ type: 'status', status: '音频网络端口错误' })); resolve(s.address().port); }); }); }
++async function bind(s) { return new Promise((resolve, reject) => { s.once('error', reject); s.bind({ port: 0, address: '0.0.0.0' }, () => { s.off('error', reject); s.on('error', () => send({ type: 'status', status: '音频网络端口错误' })); resolve(s.address().port); }); }); }
+ function decryptAudio(key, b) { if (b.length < 36)
+     throw new Error('音频包太短'); const nonce = Buffer.alloc(12); b.subarray(-8).copy(nonce, 4); return (0, crypto_1.chachaOpen)(key, nonce, b.subarray(12, -8), b.subarray(4, 12)); }
+ async function openAudioReceiver(key, o, started) {
+-    const id = nextId++, data = node_dgram_1.default.createSocket('udp6'), control = node_dgram_1.default.createSocket('udp6');
++    const id = nextId++, data = node_dgram_1.default.createSocket('udp4'), control = node_dgram_1.default.createSocket('udp4');
+     let dataPort, controlPort;
+     try {
+         [dataPort, controlPort] = await Promise.all([bind(data), bind(control)]);
+@@ -50,6 +50,7 @@
+     }
+     const r = { data, control, active: false, started: false, volume: 1, lastAuthenticatedNs: 0n };
+     receivers.set(id, r);
++    control.on('message', b => { if (!r._cdbg) { r._cdbg = 1; console.log('[audio-raw] control rx first', b.subarray(0, Math.min(16, b.length)).toString('hex'), 'len', b.length); } });
+     const stats = { packets: 0, bytes: 0, decryptErrors: 0, forwarded: 0, lastPacketAt: 0 };
+     transportStats.set(id, stats);
+     send({ type: 'audio-config', id, opts: o });
+@@ -57,7 +58,7 @@
+     // Keep the callback with its receiver. An unrelated TCP connection must not
+     // replace the established session's media-clock and microphone owner.
+     data.on('message', b => { if (receivers.get(id) !== r)
+-        return; stats.packets++; stats.bytes += b.length; stats.lastPacketAt = Date.now(); let raw; try {
++        return; if (!r._dbg) { r._dbg = 1; console.log('[audio-raw] rx first header', b.subarray(0, Math.min(12, b.length)).toString('hex'), 'len', b.length); } stats.packets++; stats.bytes += b.length; stats.lastPacketAt = Date.now(); let raw; try {
+         raw = decryptAudio(key, b);
+     }
+     catch {
+@@ -85,9 +86,10 @@
+     r.control.close();
+     receivers.delete(id);
+ } send({ type: 'audio-close', id }); }
+-function openMicUplink(key, o) { const id = nextId++; const socket = node_dgram_1.default.createSocket(o.phone.includes(':') ? 'udp6' : 'udp4'); socket.on('error', () => send({ type: 'status', status: '麦克风网络发送失败' })); microphones.set(id, { socket, key, opts: o, seq: 0, timestamp: 0, nonce: 0n }); send({ type: 'mic-open', id, opts: o }); return id; }
++function openMicUplink(key, o) { const id = nextId++; const socket = node_dgram_1.default.createSocket('udp4'); socket.on('error', e => { console.log('[audio-raw] mic socket err', e.message); send({ type: 'status', status: '麦克风网络发送失败' }); }); socket.on('message', b => { if (!socket._dbg) { socket._dbg = 1; console.log('[audio-raw] mic socket rx', b.subarray(0, Math.min(16, b.length)).toString('hex')); } }); socket.bind(0, () => { console.log('[audio-raw] mic socket bound', socket.address().address + ':' + socket.address().port); }); microphones.set(id, { socket, key, opts: o, seq: 0, timestamp: 0, nonce: 0n }); console.log('[audio-raw] openMic opts', JSON.stringify({ codec: o.codec, payloadType: o.payloadType, sampleRate: o.sampleRate, channels: o.channels, bitrate: o.bitrate, frameMs: o.frameMs, port: o.port, phone: o.phone }), 'key', Buffer.from(key).toString('hex').slice(0, 16)); send({ type: 'mic-open', id, opts: o }); return id; }
+ function micPacket(id, data, samples) { const m = microphones.get(id); if (!m || data.length > 65500 || !Number.isInteger(samples) || samples <= 0 || samples > 9600)
+-    return; const h = Buffer.alloc(12); h[0] = 128; h[1] = m.opts.payloadType & 127; h.writeUInt16BE(m.seq); h.writeUInt32BE(m.timestamp, 4); const nonce = (0, crypto_1.nonce64)(m.nonce++); const sealed = (0, crypto_1.chachaSeal)(m.key, nonce, data, h.subarray(4)); const packet = Buffer.concat([h, sealed, nonce.subarray(4)]); m.socket.send(packet, m.opts.port, m.opts.phone); m.seq = (m.seq + 1) & 65535; m.timestamp = (m.timestamp + samples) >>> 0; }
++    return; const h = Buffer.alloc(12); h[0] = 128; h[1] = m.opts.payloadType & 127; h.writeUInt16BE(m.seq, 2); h.writeUInt32BE(m.timestamp, 4); const nonce = (0, crypto_1.nonce64)(m.nonce++); const sealed = (0, crypto_1.chachaSeal)(m.key, nonce, data, h.subarray(4)); const packet = Buffer.concat([h, sealed, nonce.subarray(4)]); if (!m._dbg) { m._dbg = 1; console.log('[audio-raw] tx first header', packet.subarray(0, 12).toString('hex'), 'len', packet.length, 'to', m.opts.phone + ':' + m.opts.port, 'key', m.key.length); }
++    m.socket.send(packet, m.opts.port, m.opts.phone, e => { if (e) console.log('[audio-raw] tx err', e.message); }); m.seq = (m.seq + 1) & 65535; m.timestamp = (m.timestamp + samples) >>> 0; }
+ function closeMicUplink(id) { const m = microphones.get(id); if (m) {
+     m.socket.close();
+     microphones.delete(id);
+--- a/build/engine/nowPlaying.js
++++ b/build/engine/nowPlaying.js
+@@ -95,17 +95,22 @@
+             return;
+         }
+         if (ctrl === 4) {
+-            this.transfers.set(id, { parts: [], bytes: 0, generation: this.tags.get(id) ?? this.state.generation });
+-            this.reply(Buffer.from([id, 1]));
++            console.log('[np] refuse transfer id=' + id);
++            this.reply(Buffer.from([id, 2]));
++            return;
++        }
++        if (ctrl === 128 || ctrl === 192) {
++            console.log('[np] refuse chunk id=' + id + ' len=' + data.length);
++            this.reply(Buffer.from([id, 2]));
+             return;
+         }
+-        if (ctrl === 128 || ctrl === 192)
+-            this.transfers.set(id, { parts: [], bytes: 0, generation: this.tags.get(id) ?? this.state.generation });
+         if (![0, 64, 128, 192].includes(ctrl))
+             return;
+         const t = this.transfers.get(id);
+-        if (!t)
++        if (!t) {
++            this.reply(Buffer.from([id, 2]));
+             return;
++        }
+         t.parts.push(data);
+         t.bytes += data.length;
+         if (t.bytes > 8 * 1024 * 1024) {
+--- a/build/engine/protocol/cpStack.js
++++ b/build/engine/protocol/cpStack.js
+@@ -778,7 +778,7 @@
+                 });
+             });
+             server.on('error', reject);
+-            server.listen({ port: 0, host: '::', ipv6Only: false }, () => {
++            server.listen({ port: 0, host: '0.0.0.0' }, () => {
+                 try {
+                     this._ensureSessionOpen(session, () => server.close());
+                 }
+@@ -828,6 +828,7 @@
+     }
+     /** Momentary telephony key: send the index, then release (0). */
+     sendTelephony(index) {
++        console.log(`[cpStack] telephony HID report index=${index} (hook=1 flash=2 drop=3 mute=4)`);
+         this._sendHidReport(hid_1.TELEPHONY_HID_UID, (0, hid_1.telephonyReport)(index));
+         this._sendHidReport(hid_1.TELEPHONY_HID_UID, (0, hid_1.telephonyReport)(0));
+     }
+@@ -970,6 +971,9 @@
+         // picks OPUS for the mic (compressed audio is preferred over Wi-Fi); the encode rate is the negotiated
+         // OPUS rate (16k/24k/48k), independent of the downlink 48k.
+         const phoneMicPort = type === STREAM_TYPE_MAIN_AUDIO ? Number(sd.dataPort) || 0 : 0;
++        if (phoneMicPort > 0) {
++            try { console.log('[cpStack] SETUP audio req', JSON.stringify({ type, streamConnectionID: String(streamId), dataPort: sd.dataPort, controlPort: sd.controlPort, audioType: sd.audioType, audioFormat: sd.audioFormat, framesPerPacket: sd.framesPerPacket, latencyMs: sd.audioLatencyMs })); } catch (e) {}
++        }
+         const opusRate = fmt & 0x40000000 ? 48000 : fmt & 0x20000000 ? 24000 : fmt & 0x10000000 ? 16000 : 24000;
+         const micRate = isOpus ? opusRate : sampleRate;
+         const micChannels = isOpus ? 1 : channels;
+--- a/build/engine/protocol/iapTunnel.js
++++ b/build/engine/protocol/iapTunnel.js
+@@ -46,7 +46,7 @@
+         return new Promise((resolve, reject) => {
+             const server = node_net_1.default.createServer((sock) => this._onConnection(sock));
+             server.on('error', reject);
+-            server.listen({ port: 0, host: '::', ipv6Only: false }, () => {
++            server.listen({ port: 0, host: '0.0.0.0' }, () => {
+                 const addr = server.address();
+                 this._server = server;
+                 resolve(typeof addr === 'object' && addr ? addr.port : 0);
+--- a/build/engine/protocol/keepAliveServer.js
++++ b/build/engine/protocol/keepAliveServer.js
+@@ -15,14 +15,14 @@
+     get lastActivityNs() { return this._lastActivityNs; }
+     listen() {
+         return new Promise((resolve, reject) => {
+-            const sock = node_dgram_1.default.createSocket({ type: 'udp6', ipv6Only: false });
++            const sock = node_dgram_1.default.createSocket('udp4');
+             sock.on('error', reject);
+             sock.on('message', (_message, peer) => {
+                 const normal = (host) => host.split('%')[0].toLowerCase().replace(/^::ffff:/, '');
+                 if (this.peerHost && normal(peer.address) === normal(this.peerHost))
+                     this._lastActivityNs = process.hrtime.bigint();
+             });
+-            sock.bind(0, '::', () => {
++            sock.bind(0, '0.0.0.0', () => {
+                 this._sock = sock;
+                 resolve(sock.address().port);
+             });
+--- a/build/engine/protocol/screenStream.js
++++ b/build/engine/protocol/screenStream.js
+@@ -40,7 +40,7 @@
+         return new Promise((resolve, reject) => {
+             const server = node_net_1.default.createServer((sock) => this._onConnection(sock));
+             server.on('error', reject);
+-            server.listen({ port: 0, host: '::', ipv6Only: false }, () => {
++            server.listen({ port: 0, host: '0.0.0.0' }, () => {
+                 const addr = server.address();
+                 this._server = server;
+                 resolve(typeof addr === 'object' && addr ? addr.port : 0);
+--- a/build/engine/protocol/timingServer.js
++++ b/build/engine/protocol/timingServer.js
+@@ -74,10 +74,10 @@
+     /** Bind a dual-stack UDP port for timing and return it. */
+     listen() {
+         return new Promise((resolve, reject) => {
+-            const sock = node_dgram_1.default.createSocket({ type: 'udp6', ipv6Only: false });
++            const sock = node_dgram_1.default.createSocket('udp4');
+             sock.on('error', reject);
+             sock.on('message', (msg, rinfo) => this._onMessage(msg, rinfo));
+-            sock.bind(0, '::', () => {
++            sock.bind(0, '0.0.0.0', () => {
+                 this._sock = sock;
+                 resolve(sock.address().port);
+             });
+--- a/build/engine/run.js
++++ b/build/engine/run.js
+@@ -26,9 +26,9 @@
+     process.send?.(msg); };
+ // Upstream raw diagnostics contain phone identifiers and network addresses.
+ // The release exposes only our explicit status messages and numeric metrics.
+-console.log = () => { };
+-console.warn = () => { };
+-console.error = () => { };
++// console.log restored for ER6 debug
++// console.warn restored for ER6 debug
++// console.error restored for ER6 debug
+ let server, bonjour, accessory, bluetooth, active, guard;
+ const sessions = new Set();
+ let stopRequested = false, hadVideo = false, receivedFrames = 0, currentFps = 60, settings, ticker, videoDeadline, controlConnections = 0;
+@@ -69,7 +69,7 @@
+     diagnostic('网络参数选定', { family: nic.family, alternateFamily: nic.alternateFamily || 'none', ipv6ScopeValid: !!nic.scope, channel: cfg.channel, accessPointProvided: !!cfg.accessPointMac });
+     const bt = await nativeList();
+     diagnostic('蓝牙枚举完成', { pairedDevices: bt.devices.length, selectedPresent: bt.devices.some((d) => d.address === cfg.targetBluetooth) });
+-    videoGate = new videoFrameGate_1.VideoFrameGate({ send: frame => send({ type: 'video-frame', ...frame }), pause: paused => (active || videoOwner)?.setMainVideoBackpressure(paused), requestKey: () => (active || videoOwner)?.forceMainKeyframe() });
++    videoGate = new videoFrameGate_1.VideoFrameGate({ send: frame => send({ type: 'video-frame', ...frame }), pause: paused => (active || videoOwner)?.setMainVideoBackpressure(paused), requestKey: () => (active || videoOwner)?.forceMainKeyframe(), reconfigure: (data, generation) => send({ type: 'video-config', data, generation, width: cfg.width, height: cfg.height }) });
+     if (stopRequested)
+         return;
+     if (!bt.devices.some((d) => d.address === cfg.targetBluetooth))
+@@ -174,7 +174,7 @@
+         status('TCP17000接收端口不可用，请检查端口占用');
+         shutdown();
+     } });
+-    await new Promise((resolve, reject) => { server.once('error', reject); server.listen({ port: 17000, host: '::', ipv6Only: false }, resolve); });
++    await new Promise((resolve, reject) => { server.once('error', reject); server.listen({ port: 17000, host: '0.0.0.0', ipv6Only: false }, resolve); });
+     if (stopRequested)
+         return;
+     status('网络接收端已就绪', 'TCP17000；IPv4/IPv6双栈监听；接入点标识：' + (cfg.wirelessMode === 'lan' && cfg.accessPointMac ? '已提供' : '使用接口标识'));
+@@ -314,6 +314,12 @@
+         }
+         if (msg.command === 'media' && Number.isInteger(msg.index) && msg.index >= 1 && msg.index <= 5)
+             active?.sendMedia(msg.index);
++        if (msg.command === 'telephony' && Number.isInteger(msg.index) && msg.index >= 1 && msg.index <= 4)
++            active?.sendTelephony(msg.index);
++        if (msg.command === 'home') {
++            console.log('[run] home key -> knob AC Home');
++            active?.sendKnob({ home: true });
++        }
+         if (msg.command === 'seek' && playing && Number.isFinite(msg.ms) && playing.seek(msg.ms))
+             accessory?.seek(Math.round(playing.state.positionMs));
+         if (msg.command === 'audio') {
+--- a/build/engine/videoFrameGate.js
++++ b/build/engine/videoFrameGate.js
+@@ -35,6 +35,7 @@
+         this.stallMs = options.stallMs || 2000;
+     }
+     configure(description) {
++        this.description = description;
+         this.generation++;
+         this.pending.clear();
+         this.pendingBytes = 0;
+@@ -112,6 +113,9 @@
+         this.waitingKeyframe = true;
+         this.resetReason = reason;
+         this.recoveries++;
++        // 代次递增后宿主还停在旧代次会拒收新帧: 把当前 config 按新代次重发, 让宿主同步代次。
++        if (this.description && this.options.reconfigure)
++            this.options.reconfigure(this.description, this.generation);
+         this.request();
+         this.setPaused(false);
+     }

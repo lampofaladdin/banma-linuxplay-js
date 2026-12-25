@@ -1,0 +1,14 @@
+[Unit]
+Description=LinuxPlay daily CarPlay on ER6
+After=local-fs.target
+RequiresMountsFor=/data/linuxplay /data/carplay
+
+[Service]
+Type=simple
+ExecStart=/bin/sh /data/carplay/node.sh /data/linuxplay/daily-er6.js
+Restart=no
+ExecStop=/bin/sh /data/linuxplay/hotspot-full-er6.sh --stop-launcher
+TimeoutStopSec=150
+
+[Install]
+WantedBy=multi-user.target

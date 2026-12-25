@@ -1,0 +1,20 @@
+--- a/build/engine/run.js
++++ b/build/engine/run.js
+@@ -79,7 +79,7 @@
+         clearTimeout(videoDeadline); videoDeadline = setTimeout(() => { if (!hadVideo && !stopRequested) {
+         status(controlConnections ? 'CarPlay视频连接超时' : 'iPhone网络连接超时', controlConnections ? '请检查当前无线模式的网络接口和防火墙' : networkWaitDetail);
+         shutdown();
+-    } }, 45000); };
++    } }, 180000); };
+     const deviceId = (0, identity_1.accessoryDeviceId)(identity.pubRaw);
+     const icons = [256, 512].map(size => ({ widthPixels: size, heightPixels: size, data: node_fs_1.default.readFileSync(node_path_1.default.join(process.env.WINPLAY_RESOURCES, 'icons', `winplay-${size}.png`)) }));
+     const config = { networkScope: nic.scope, deviceName: 'LinuxPlay', deviceId, btMac: bt.adapter, sourceVersion: '950.7.1', hevc: false, h264: true, main: { widthPixels: cfg.width, heightPixels: cfg.height, fps: cfg.fps, primaryInputDevice: 1, viewArea: { top: 0, bottom: 0, left: 0, right: 0 }, safeArea: { top: 0, bottom: 0, left: 0, right: 0 }, safeAreaDrawOutside: true }, port: 17000, entertainmentSampleRate: 48000, audioVolume: (type) => type === 2 ? settings.callVolume : type === 1 ? 1 : settings.mediaVolume, audioDevice: () => settings.outputDevice || undefined, audioInputDevice: () => settings.inputDevice || undefined, mfi: signer, oemLabel: 'LinuxPlay', icons, rightHandDrive: false };
+@@ -252,7 +252,7 @@
+                         diagnostic('网络交接超时', bonjour?.summary() || {});
+                         status('iPhone网络连接超时', networkWaitDetail);
+                         shutdown();
+-                    } }, 45000);
++                    } }, 180000);
+                 if (currentFps <= 60 && !videoDeadline)
+                     armVideoDeadline();
+                 status('已发送CarPlay参数，等待iPhone网络连接');
